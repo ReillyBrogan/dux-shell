@@ -7,6 +7,7 @@ import Quickshell.Io
 import qs.Common
 import qs.Services
 import qs.DCommon.Common as DCommon
+import "../Common/UmbrielLayerRules.js" as UmbrielLayerRules
 
 Singleton {
     id: root
@@ -29,7 +30,44 @@ Singleton {
     property bool _overviewStepPending: false
     property bool _overviewClosing: false
     property string _overviewOriginWindow: ""
-    readonly property string focusedOutput: workspaces.find(ws => ws.focused)?.output ?? ""
+    property int _focusOnTypeRuleRequestId: 0
+    property bool _focusOnTypeRuleQueryPending: false
+    property bool _focusOnTypeRuleActive: false
+    readonly property bool typeInOverviewSupported: UmbrielLayerRules.supportsTypeInOverview(DMSService.capabilities)
+    readonly property bool focusOnTypeInOverviewRuleActive: typeInOverviewSupported && _focusOnTypeRuleActive
+    readonly property string focusedOutput: {
+        const focused = outputs.find(output => output.focused === true)?.name ?? "";
+        return focused !== "" ? focused : (workspaces.find(ws => ws.focused === true)?.output ?? "");
+    }
+
+    Component.onCompleted: {
+        if (_focusOnTypeRuleRelevant())
+            _refreshFocusOnTypeRule();
+    }
+
+    onActiveChanged: {
+        if (active)
+            _refreshFocusOnTypeRule();
+        else
+            _cancelFocusOnTypeRuleQuery();
+    }
+
+    onTypeInOverviewSupportedChanged: {
+        if (typeInOverviewSupported)
+            _refreshFocusOnTypeRule();
+        else
+            _cancelFocusOnTypeRuleQuery();
+    }
+
+    Connections {
+        target: SettingsData
+        function onUmbrielOverviewOverlayEnabledChanged() {
+            if (SettingsData.umbrielOverviewOverlayEnabled)
+                root._refreshFocusOnTypeRule();
+            else
+                root._cancelFocusOnTypeRuleQuery();
+        }
+    }
 
     onOverviewOpenChanged: {
         _overviewStepId++;
@@ -57,12 +95,14 @@ Singleton {
         onConnectionStateChanged: {
             if (!linkUp) {
                 root._resetOverviewState();
+                root._cancelFocusOnTypeRuleQuery();
                 return;
             }
             send({
                 "cmd": "subscribe",
                 "events": ["workspaces", "windows", "outputs", "overview"]
             });
+            root._refreshFocusOnTypeRule();
         }
 
         parser: SplitParser {
@@ -118,6 +158,38 @@ Singleton {
         }
         if (message.err)
             log.debug("Request failed:", message.err);
+    }
+
+    function _focusOnTypeRuleRelevant() {
+        return active && typeInOverviewSupported && SettingsData.umbrielOverviewOverlayEnabled;
+    }
+
+    function _cancelFocusOnTypeRuleQuery() {
+        _focusOnTypeRuleRequestId++;
+        _focusOnTypeRuleQueryPending = false;
+        _focusOnTypeRuleActive = false;
+    }
+
+    // Umbriel has no config-reload event yet, so refresh on reconnect, capability arrival, or enabling the overlay.
+    function _refreshFocusOnTypeRule() {
+        if (!_focusOnTypeRuleRelevant()) {
+            _cancelFocusOnTypeRuleQuery();
+            return;
+        }
+        if (_focusOnTypeRuleQueryPending)
+            return;
+        const requestId = ++_focusOnTypeRuleRequestId;
+        _focusOnTypeRuleQueryPending = true;
+        Proc.runCommand(null, ["umbriel", "config", "get", "layer_rule", "--json"], (text, exitCode) => {
+            if (requestId !== _focusOnTypeRuleRequestId)
+                return;
+            _focusOnTypeRuleQueryPending = false;
+            if (!_focusOnTypeRuleRelevant()) {
+                _focusOnTypeRuleActive = false;
+                return;
+            }
+            _focusOnTypeRuleActive = UmbrielLayerRules.configEnablesFocusOnTypeInOverview(text, exitCode, DMSService.capabilities, "dms:umbriel-overview-spotlight", "overlay");
+        }, 0);
     }
 
     function _tomlKey(name) {

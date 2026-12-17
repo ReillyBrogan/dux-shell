@@ -242,12 +242,15 @@ Scope {
                 }
 
                 function updateFocusOnMap() {
-                    if (typeInOverview)
-                        WlrLayershell.focusOnMap = false;
+                    WlrLayershell.focusOnMap = !typeInOverview;
                 }
 
                 Component.onCompleted: updateFocusOnMap()
-                onTypeInOverviewChanged: updateFocusOnMap()
+                onTypeInOverviewChanged: {
+                    updateFocusOnMap();
+                    if (typeInOverview)
+                        Qt.callLater(releaseIdleKeyboardFocus);
+                }
 
                 mask: Region {
                     item: overlayVisible && spotlightShown ? spotlightContainer : null
