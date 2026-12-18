@@ -23748,7 +23748,7 @@
       "touch"
     ],
     "parentLabel": "Appearance",
-    "conditionKey": "isHyprland"
+    "conditionKey": "isHyprlandOrUmbriel"
   },
   {
     "section": "cursorHideWhenTyping",
@@ -23763,7 +23763,7 @@
       "typing"
     ],
     "parentLabel": "Appearance",
-    "conditionKey": "isHyprlandOrNiri"
+    "conditionKey": "isNiriOrHyprlandOrUmbriel"
   },
   {
     "section": "cursorSize",
