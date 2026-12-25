@@ -9,6 +9,7 @@ import qs.Common
 import qs.Services
 import qs.DCommon.Common as DCommon
 import "../Common/UmbrielConfig.js" as UmbrielConfig
+import "../Common/UmbrielLayerRules.js" as UmbrielLayerRules
 
 Singleton {
     id: root
@@ -79,7 +80,47 @@ Singleton {
     property bool _overviewStepPending: false
     property bool _overviewClosing: false
     property string _overviewOriginWindow: ""
-    readonly property string focusedOutput: workspaces.find(ws => ws.focused)?.output ?? ""
+    property int _focusOnTypeRuleRequestId: 0
+    property bool _focusOnTypeRuleQueryPending: false
+    property bool _focusOnTypeRuleActive: false
+    property var configFeatures: []
+    property bool _layoutGenerationPending: false
+    readonly property bool typeInOverviewSupported: UmbrielLayerRules.supportsTypeInOverview(configFeatures)
+    readonly property bool focusOnTypeInOverviewRuleActive: typeInOverviewSupported && _focusOnTypeRuleActive
+    readonly property string overviewLayerNamespace: UmbrielLayerRules.overviewNamespace()
+    readonly property string focusedOutput: _focusedOutputName(outputs, workspaces)
+
+    Component.onCompleted: {
+        configFeatures = _reportedFeatures();
+        if (CompositorService.isUmbriel && SettingsData._hasLoaded)
+            generateLayoutConfig();
+        if (_focusOnTypeRuleRelevant())
+            _refreshFocusOnTypeRule();
+    }
+
+    onTypeInOverviewSupportedChanged: {
+        if (typeInOverviewSupported)
+            _refreshFocusOnTypeRule();
+        else
+            _cancelFocusOnTypeRuleQuery();
+    }
+
+    Connections {
+        target: DMSService
+        function onCapabilitiesReceived() {
+            root._applyCapabilities();
+        }
+    }
+
+    Connections {
+        target: SettingsData
+        function onUmbrielOverviewOverlayEnabledChanged() {
+            if (SettingsData.umbrielOverviewOverlayEnabled)
+                root._refreshFocusOnTypeRule();
+            else
+                root._cancelFocusOnTypeRuleQuery();
+        }
+    }
 
     property int currentKeyboardLayoutIndex: 0
     property var keyboardLayoutNames: []
@@ -105,6 +146,7 @@ Singleton {
     onActiveChanged: {
         if (active) {
             shadowRefreshTimer.restart();
+            _refreshFocusOnTypeRule();
             return;
         }
         shadowRefreshTimer.stop();
@@ -115,6 +157,7 @@ Singleton {
         layoutShadowed = [];
         cursorShadowed = [];
         _fragmentLastContent = ({});
+        _cancelFocusOnTypeRuleQuery();
     }
 
     Timer {
@@ -189,12 +232,14 @@ Singleton {
         onConnectionStateChanged: {
             if (!linkUp) {
                 root._resetOverviewState();
+                root._cancelFocusOnTypeRuleQuery();
                 return;
             }
             send({
                 "cmd": "subscribe",
                 "events": ["workspaces", "windows", "outputs", "overview", "keyboard_layout"]
             });
+            root._refreshFocusOnTypeRule();
         }
 
         parser: SplitParser {
@@ -256,6 +301,59 @@ Singleton {
         }
         if (message.err)
             log.debug("Request failed:", message.err);
+    }
+
+    function _reportedFeatures() {
+        return DMSService.capabilities.filter(capability => capability.startsWith("umbriel."));
+    }
+
+    function _applyCapabilities() {
+        const features = _reportedFeatures();
+        const changed = features.join() !== configFeatures.join();
+        if (changed)
+            configFeatures = features;
+        if (changed || _layoutGenerationPending)
+            generateLayoutConfig();
+        _refreshFocusOnTypeRule();
+    }
+
+    function _focusOnTypeRuleRelevant() {
+        return active && typeInOverviewSupported && SettingsData.umbrielOverviewOverlayEnabled;
+    }
+
+    function _cancelFocusOnTypeRuleQuery() {
+        _focusOnTypeRuleRequestId++;
+        _focusOnTypeRuleQueryPending = false;
+        _focusOnTypeRuleActive = false;
+    }
+
+    // Umbriel has no config-reload event yet, so refresh on reconnect, capability arrival, or enabling the overlay.
+    function _refreshFocusOnTypeRule() {
+        if (!_focusOnTypeRuleRelevant()) {
+            _cancelFocusOnTypeRuleQuery();
+            return;
+        }
+        if (_focusOnTypeRuleQueryPending)
+            return;
+        const requestId = ++_focusOnTypeRuleRequestId;
+        _focusOnTypeRuleQueryPending = true;
+        Proc.runCommand(null, ["umbriel", "config", "get", "layer_rule", "--json"], (text, exitCode) => {
+            if (requestId !== _focusOnTypeRuleRequestId)
+                return;
+            _focusOnTypeRuleQueryPending = false;
+            if (!_focusOnTypeRuleRelevant()) {
+                _focusOnTypeRuleActive = false;
+                return;
+            }
+            _focusOnTypeRuleActive = UmbrielLayerRules.configEnablesFocusOnTypeInOverview(text, exitCode, configFeatures);
+        }, 0);
+    }
+
+    function _focusedOutputName(outputList, workspaceList) {
+        const focused = (outputList ?? []).find(output => output.focused === true)?.name ?? "";
+        if (focused !== "")
+            return focused;
+        return (workspaceList ?? []).find(ws => ws.focused === true)?.output ?? "";
     }
 
     function _tomlKey(name) {
@@ -431,8 +529,13 @@ Singleton {
     function generateLayoutConfig() {
         if (!CompositorService.isUmbriel || !SettingsData._hasLoaded)
             return;
+        if (DMSService.capabilities.length === 0) {
+            _layoutGenerationPending = true;
+            return;
+        }
+        _layoutGenerationPending = false;
         const spacing = Math.max(4, (SettingsData.getPrimaryBarConfig()?.spacing ?? 4));
-        const config = UmbrielConfig.layoutConfig(SettingsData, Theme.windowRadius, spacing);
+        const config = UmbrielConfig.layoutConfig(SettingsData, Theme.windowRadius, spacing, typeInOverviewSupported);
         writeFragment("layout", layoutPath, config.content);
     }
 
@@ -515,9 +618,11 @@ Singleton {
         }
         if (confirmed !== true)
             shadowConfirmTimer.stop();
+        // Reloads are asynchronous, so refresh the active layer rule after the debounce like the shadow checks.
+        _refreshFocusOnTypeRule();
         const revision = ++_shadowRevision;
         const spacing = Math.max(4, (SettingsData.getPrimaryBarConfig()?.spacing ?? 4));
-        const layout = UmbrielConfig.layoutConfig(SettingsData, Theme.windowRadius, spacing);
+        const layout = UmbrielConfig.layoutConfig(SettingsData, Theme.windowRadius, spacing, typeInOverviewSupported);
         if (!layoutWriteFailed)
             _checkShadowGroup("layout", "layout.toml", layout.expected, revision, confirmed === true);
         const cursor = UmbrielConfig.cursorConfig(SettingsData);

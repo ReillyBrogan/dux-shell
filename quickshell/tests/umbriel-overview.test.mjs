@@ -232,3 +232,147 @@ test("vertical workspace arrows keep directional focus and workspace fallback", 
         context.focusOverviewDirection(direction);
     assert.deepEqual(plain(actions), ["window-focus-left", "window-focus-right", "window-focus-or-workspace-up", "window-focus-or-workspace-down"]);
 });
+
+test("focus-on-type config lookup suppresses duplicates and ignores stale or irrelevant callbacks", () => {
+    const commands = [];
+    const callbacks = [];
+    const parsed = [];
+    const context = vm.createContext({
+        active: false,
+        typeInOverviewSupported: true,
+        SettingsData: { umbrielOverviewOverlayEnabled: true },
+        DMSService: { capabilities: [] },
+        configFeatures: ["umbriel.type-in-overview"],
+        _focusOnTypeRuleRequestId: 0,
+        _focusOnTypeRuleQueryPending: false,
+        _focusOnTypeRuleActive: false,
+        Proc: {
+            runCommand: (_name, args, callback) => {
+                commands.push(args);
+                callbacks.push(callback);
+            }
+        },
+        UmbrielLayerRules: {
+            configEnablesFocusOnTypeInOverview: (text, exitCode, capabilities) => {
+                parsed.push([text, exitCode, capabilities]);
+                return text === "enabled" && exitCode === 0 && Array.isArray(capabilities) && capabilities.includes("umbriel.type-in-overview");
+            }
+        }
+    });
+    context.root = context;
+    for (const name of ["_focusOnTypeRuleRelevant", "_cancelFocusOnTypeRuleQuery", "_refreshFocusOnTypeRule"])
+        vm.runInContext(functionSource(name), context);
+
+    context._refreshFocusOnTypeRule();
+    assert.equal(commands.length, 0, "an irrelevant state spawns nothing");
+    assert.equal(context._focusOnTypeRuleActive, false);
+
+    context.active = true;
+    context._refreshFocusOnTypeRule();
+    context._refreshFocusOnTypeRule();
+    assert.deepEqual(plain(commands), [["umbriel", "config", "get", "layer_rule", "--json"]], "an in-flight query suppresses duplicates");
+    callbacks.shift()("enabled", 0);
+    assert.equal(context._focusOnTypeRuleActive, true);
+    assert.equal(context._focusOnTypeRuleQueryPending, false);
+    assert.deepEqual(plain(parsed), [["enabled", 0, ["umbriel.type-in-overview"]]]);
+
+    context._refreshFocusOnTypeRule();
+    const stale = callbacks.shift();
+    context._cancelFocusOnTypeRuleQuery();
+    assert.equal(context._focusOnTypeRuleActive, false);
+    stale("enabled", 0);
+    assert.equal(context._focusOnTypeRuleActive, false, "a cancelled callback cannot re-enable the rule");
+
+    context._refreshFocusOnTypeRule();
+    const irrelevant = callbacks.shift();
+    context.typeInOverviewSupported = false;
+    irrelevant("enabled", 0);
+    assert.equal(context._focusOnTypeRuleActive, false, "a callback that loses relevance leaves the rule off");
+    assert.equal(parsed.length, 1, "an irrelevant callback does not parse");
+});
+
+test("layout generation waits for capabilities and keeps the last known feature support", () => {
+    const calls = [];
+    const writes = [];
+    const context = vm.createContext({
+        CompositorService: { isUmbriel: true },
+        SettingsData: { _hasLoaded: true, getPrimaryBarConfig: () => ({ spacing: 4 }) },
+        DMSService: { capabilities: [] },
+        Theme: { windowRadius: 12 },
+        configFeatures: ["umbriel.type-in-overview"],
+        typeInOverviewSupported: true,
+        _layoutGenerationPending: false,
+        layoutPath: "/tmp/layout.toml",
+        UmbrielConfig: {
+            layoutConfig: (...args) => {
+                calls.push(args);
+                return { content: "layout" };
+            }
+        },
+        writeFragment: (kind, path, content) => writes.push([kind, path, content])
+    });
+    context.root = context;
+    vm.runInContext(functionSource("generateLayoutConfig"), context);
+
+    context.generateLayoutConfig();
+    assert.equal(context._layoutGenerationPending, true, "an unknown capability list defers layout generation");
+    assert.deepEqual(writes, []);
+
+    context.DMSService.capabilities = ["plugins", "umbriel.type-in-overview"];
+    context.generateLayoutConfig();
+    assert.equal(context._layoutGenerationPending, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][3], true, "the cached feature support is used when capabilities arrive");
+    assert.deepEqual(writes, [["layout", "/tmp/layout.toml", "layout"]]);
+});
+
+test("capability updates preserve cached features and flush a pending layout", () => {
+    const calls = [];
+    let refreshes = 0;
+    const context = vm.createContext({
+        DMSService: { capabilities: [] },
+        configFeatures: [],
+        _layoutGenerationPending: true,
+        generateLayoutConfig: () => calls.push(context.DMSService.capabilities.slice()),
+        _refreshFocusOnTypeRule: () => refreshes++
+    });
+    context.root = context;
+    for (const name of ["_reportedFeatures", "_applyCapabilities"])
+        vm.runInContext(functionSource(name), context);
+
+    context.DMSService.capabilities = ["plugins"];
+    context._applyCapabilities();
+    assert.deepEqual(calls, [["plugins"]], "an unsupported build still writes its layout once capabilities arrive");
+    assert.deepEqual(plain(context.configFeatures), []);
+    assert.equal(context._layoutGenerationPending, true, "the test spy leaves the pending state alone");
+
+    context._layoutGenerationPending = false;
+    context.DMSService.capabilities = ["plugins", "umbriel.type-in-overview"];
+    context._applyCapabilities();
+    assert.deepEqual(plain(context.configFeatures), ["umbriel.type-in-overview"]);
+    assert.equal(calls.length, 2);
+
+    context.DMSService.capabilities = [];
+    assert.deepEqual(plain(context.configFeatures), ["umbriel.type-in-overview"], "disconnect keeps the cached feature list");
+    assert.equal(calls.length, 2, "disconnect does not rewrite the layout");
+
+    context.DMSService.capabilities = ["plugins", "umbriel.type-in-overview"];
+    context._applyCapabilities();
+    assert.equal(calls.length, 2, "reconnect with unchanged capabilities does not rewrite the layout");
+    assert.equal(refreshes, 3);
+});
+
+test("focused output prefers the outputs event and falls back to workspaces", () => {
+    const context = vm.createContext({});
+    context.root = context;
+    vm.runInContext(functionSource("_focusedOutputName"), context);
+    assert.equal(context._focusedOutputName(
+        [{ name: "DP-2", focused: true }, { name: "DP-1", focused: false }],
+        [{ output: "DP-1", focused: true }]
+    ), "DP-2");
+    assert.equal(context._focusedOutputName(
+        [{ name: "DP-1", focused: false }],
+        [{ output: "DP-2", focused: true }]
+    ), "DP-2");
+    assert.equal(context._focusedOutputName([], []), "");
+});
